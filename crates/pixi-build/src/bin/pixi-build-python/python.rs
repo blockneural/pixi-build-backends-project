@@ -3,6 +3,8 @@ use std::{collections::BTreeMap, path::Path, str::FromStr, sync::Arc};
 use chrono::Utc;
 use miette::{Context, IntoDiagnostic};
 use pixi_build_backend::{
+    dependencies::MatchspecExtractor,
+    manifest_ext::ManifestExt,
     protocol::{Protocol, ProtocolFactory},
     utils::TemporaryRenderedRecipe,
 };
@@ -29,7 +31,7 @@ use rattler_build::{
     tool_configuration::Configuration,
 };
 use rattler_conda_types::{
-    package::ArchiveType, ChannelConfig, MatchSpec, NoArchType, PackageName, Platform, Version,
+    package::ArchiveType, ChannelConfig, MatchSpec, NoArchType, PackageName, Platform,
 };
 use rattler_package_streaming::write::CompressionLevel;
 use reqwest::Url;
@@ -82,41 +84,12 @@ impl PythonBuildBackend {
         }
     }
 
-    /// Returns the root directory of the pixi project.
-    pub fn manifest_root(&self) -> &Path {
-        self.manifest
-            .path
-            .parent()
-            .expect("manifest should always reside in a directory")
-    }
-
-    /// Returns the channels from the manifest.
-    fn channels(&self, channel_config: &ChannelConfig) -> Vec<Url> {
-        self.manifest
-            .parsed
-            .project
-            .channels
-            .iter()
-            .map(|c| c.channel.clone().into_base_url(channel_config))
-            .collect()
-    }
-
     /// Returns the requirements of the project that should be used for a
     /// recipe.
-    fn requirements(&self, channel_config: &ChannelConfig) -> (Requirements, Installer) {
-        fn dependencies_into_matchspecs(
-            deps: Dependencies<PackageName, PixiSpec>,
-            channel_config: &ChannelConfig,
-        ) -> Vec<MatchSpec> {
-            deps.into_specs()
-                .filter_map(|(name, spec)| {
-                    spec.try_into_nameless_match_spec(channel_config)
-                        .expect("failed to convert spec into match spec")
-                        .map(|spec| MatchSpec::from_nameless(spec, Some(name)))
-                })
-                .collect()
-        }
-
+    fn requirements(
+        &self,
+        channel_config: &ChannelConfig,
+    ) -> miette::Result<(Requirements, Installer)> {
         let mut requirements = Requirements::default();
         let default_features = [self.manifest.default_feature()];
 
@@ -168,20 +141,26 @@ impl PythonBuildBackend {
             }
         }
 
-        requirements.build = dependencies_into_matchspecs(build_dependencies, channel_config)
+        requirements.build = MatchspecExtractor::new(channel_config.clone())
+            .with_ignore_self(true)
+            .extract(build_dependencies)?
             .into_iter()
             .map(Dependency::Spec)
             .collect();
-        requirements.host = dependencies_into_matchspecs(host_dependencies, channel_config)
+        requirements.host = MatchspecExtractor::new(channel_config.clone())
+            .with_ignore_self(true)
+            .extract(host_dependencies)?
             .into_iter()
             .map(Dependency::Spec)
             .collect();
-        requirements.run = dependencies_into_matchspecs(run_dependencies, channel_config)
+        requirements.run = MatchspecExtractor::new(channel_config.clone())
+            .with_ignore_self(true)
+            .extract(run_dependencies)?
             .into_iter()
             .map(Dependency::Spec)
             .collect();
 
-        (requirements, installer)
+        Ok((requirements, installer))
     }
 
     /// Constructs a [`Recipe`] from the current manifest.
@@ -197,22 +176,13 @@ impl PythonBuildBackend {
             miette::bail!("a 'name' field is required in the project manifest");
         };
         let name = PackageName::from_str(&name).into_diagnostic()?;
-
-        // Parse the package version from the manifest. The version is optional, so we
-        // default to "0dev0" if it is not present.
-        let version = self
-            .manifest
-            .parsed
-            .project
-            .version
-            .clone()
-            .unwrap_or_else(|| Version::from_str("0dev0").unwrap());
+        let version = self.manifest.version_or_default().clone();
 
         // TODO: NoArchType???
         let noarch_type = NoArchType::python();
 
         // TODO: Read from config / project.
-        let (requirements, installer) = self.requirements(channel_config);
+        let (requirements, installer) = self.requirements(channel_config)?;
         let build_platform = Platform::current();
         let build_number = 0;
 
@@ -232,6 +202,7 @@ impl PythonBuildBackend {
                 version: version.into(),
                 name,
             },
+            context: Default::default(),
             cache: None,
             source: vec![Source::Path(PathSource {
                 // TODO: How can we use a git source?
@@ -378,11 +349,16 @@ impl Protocol for PythonBuildBackend {
     ) -> miette::Result<CondaMetadataResult> {
         let channel_config = ChannelConfig {
             channel_alias: params.channel_configuration.base_url,
-            root_dir: self.manifest_root().to_path_buf(),
+            root_dir: self.manifest.manifest_root().to_path_buf(),
         };
-        let channels = params
-            .channel_base_urls
-            .unwrap_or_else(|| self.channels(&channel_config));
+        let channels = match params.channel_base_urls {
+            Some(channels) => channels,
+            None => self
+                .manifest
+                .resolved_project_channels(&channel_config)
+                .into_diagnostic()
+                .context("failed to determine channels from the manifest")?,
+        };
 
         // TODO: Determine how and if we can determine this from the manifest.
         let recipe = self.recipe(&channel_config)?;
@@ -399,6 +375,7 @@ impl Protocol for PythonBuildBackend {
         let tool_config = Configuration::builder()
             .with_logging_output_handler(self.logging_output_handler.clone())
             .with_channel_config(channel_config.clone())
+            .with_testing(false)
             .finish();
 
         let temp_recipe = TemporaryRenderedRecipe::from_output(&output)?;
@@ -428,13 +405,13 @@ impl Protocol for PythonBuildBackend {
                     .depends
                     .iter()
                     .map(DependencyInfo::spec)
-                    .cloned()
+                    .map(MatchSpec::to_string)
                     .collect(),
                 constraints: finalized_deps
                     .constraints
                     .iter()
                     .map(DependencyInfo::spec)
-                    .cloned()
+                    .map(MatchSpec::to_string)
                     .collect(),
                 license: output.recipe.about.license.map(|l| l.to_string()),
                 license_family: output.recipe.about.license_family,
@@ -447,11 +424,16 @@ impl Protocol for PythonBuildBackend {
     async fn build_conda(&self, params: CondaBuildParams) -> miette::Result<CondaBuildResult> {
         let channel_config = ChannelConfig {
             channel_alias: params.channel_configuration.base_url,
-            root_dir: self.manifest_root().to_path_buf(),
+            root_dir: self.manifest.manifest_root().to_path_buf(),
         };
-        let channels = params
-            .channel_base_urls
-            .unwrap_or_else(|| self.channels(&channel_config));
+        let channels = match params.channel_base_urls {
+            Some(channels) => channels,
+            None => self
+                .manifest
+                .resolved_project_channels(&channel_config)
+                .into_diagnostic()
+                .context("failed to determine channels from the manifest")?,
+        };
 
         let recipe = self.recipe(&channel_config)?;
         let output = Output {
@@ -467,6 +449,7 @@ impl Protocol for PythonBuildBackend {
         let tool_config = Configuration::builder()
             .with_logging_output_handler(self.logging_output_handler.clone())
             .with_channel_config(channel_config.clone())
+            .with_testing(false)
             .finish();
 
         let temp_recipe = TemporaryRenderedRecipe::from_output(&output)?;
