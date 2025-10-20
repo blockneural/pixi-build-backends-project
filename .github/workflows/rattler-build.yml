@@ -46,7 +46,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+      - uses: prefix-dev/setup-pixi@59d669bca01299140a23e5e8a9f713ad36f1f069 # v0.8.1
         with:
           environments: build-self
       - name: Enable long paths
